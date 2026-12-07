@@ -708,6 +708,12 @@ let evacuate ~__context ~host ~network ~evacuate_batch_size =
           warn "Host.evacuate: another migration failed: %s"
             (ExnHelper.string_of_exn exn)
     in
+    let warn_and_ignore what f =
+      try f ()
+      with exn ->
+        warn "Host.evacuate: ignoring failure to %s: %s" what
+          (ExnHelper.string_of_exn exn)
+    in
     let start x =
       match api_fn ~rpc ~session_id x with
       | task ->
@@ -737,19 +743,31 @@ let evacuate ~__context ~host ~network ~evacuate_batch_size =
 
         let single_task_progress = 1.0 /. plans_length in
         let on_each_task_completion completed_task_count completed_task =
-          (* Clean up the completed task. A failed one has no local
+          (* Nothing here may raise: that would end the wait, and the
+             [finally] below would destroy the tasks of the migrations still
+             running and log out their session. A failed task has no local
              backtrace, its own is kept in the task record. *)
-          Option.iter
-            (fun exn -> record_failure (exn, Printexc.get_callstack 0))
-            (task_failure completed_task) ;
-          destroy ~rpc ~session_id ~self:completed_task ;
           tasks_pending := Tasks.TaskSet.remove completed_task !tasks_pending ;
+          ( match task_failure completed_task with
+          | failure ->
+              Option.iter
+                (fun exn -> record_failure (exn, Printexc.get_callstack 0))
+                failure
+          | exception exn ->
+              record_failure (exn, Printexc.get_raw_backtrace ())
+          ) ;
+          (* The DB GC may have destroyed the task already *)
+          warn_and_ignore "destroy a completed task" (fun () ->
+              destroy ~rpc ~session_id ~self:completed_task
+          ) ;
 
           (* Update progress *)
           let progress =
             Int.to_float completed_task_count *. single_task_progress
           in
-          TaskHelper.set_progress ~__context progress ;
+          warn_and_ignore "set the progress" (fun () ->
+              TaskHelper.set_progress ~__context progress
+          ) ;
 
           (* Schedule a new task, if there are any left and none has failed *)
           match (!first_failure, !tasks_left) with
@@ -772,7 +790,11 @@ let evacuate ~__context ~host ~network ~evacuate_batch_size =
           )
           (fun () ->
             Tasks.TaskSet.iter
-              (fun self -> destroy ~rpc ~session_id ~self)
+              (fun self ->
+                warn_and_ignore "destroy a pending task" (fun () ->
+                    destroy ~rpc ~session_id ~self
+                )
+              )
               !tasks_pending
           )
     ) ;
